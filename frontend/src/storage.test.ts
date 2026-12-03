@@ -1,12 +1,15 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   createSession,
+  loadActiveSessionId,
   loadApiKey,
   loadSessions,
   requestSessionId,
+  saveActiveSessionId,
   saveApiKey,
   saveSessions,
   sessionTitle,
+  userStorageKey,
 } from "./storage";
 
 describe("session storage", () => {
@@ -26,6 +29,39 @@ describe("session storage", () => {
     saveApiKey("  demo-secret  ");
     expect(loadApiKey()).toBe("demo-secret");
     expect(localStorage.length).toBe(0);
+  });
+
+  it("isolates sessions and active ids by owner", () => {
+    const aliceSession = createSession();
+    const bobSession = createSession();
+
+    saveSessions([aliceSession], "user:alice");
+    saveSessions([bobSession], "user:bob");
+    saveActiveSessionId(aliceSession.id, "user:alice");
+    saveActiveSessionId(bobSession.id, "user:bob");
+
+    expect(loadSessions("user:alice")).toEqual([aliceSession]);
+    expect(loadSessions("user:bob")).toEqual([bobSession]);
+    expect(loadSessions("local")).toEqual([]);
+    expect(loadActiveSessionId("user:alice")).toBe(aliceSession.id);
+    expect(loadActiveSessionId("user:bob")).toBe(bobSession.id);
+    expect(userStorageKey("alice")).toBe("user:alice");
+    expect(userStorageKey(null)).toBe("local");
+  });
+
+  it("migrates legacy unscoped sessions into the local namespace once", () => {
+    const legacySession = createSession();
+    localStorage.setItem("enterprise-agent.sessions.v1", JSON.stringify([legacySession]));
+    localStorage.setItem("enterprise-agent.active-session.v1", legacySession.id);
+
+    expect(loadSessions("user:alice")).toEqual([]);
+    expect(localStorage.getItem("enterprise-agent.sessions.v1")).not.toBeNull();
+
+    expect(loadSessions("local")).toEqual([legacySession]);
+    expect(loadActiveSessionId("local")).toBe(legacySession.id);
+    expect(localStorage.getItem("enterprise-agent.sessions.v1")).toBeNull();
+    expect(localStorage.getItem("enterprise-agent.active-session.v1")).toBeNull();
+    expect(loadSessions("local")).toEqual([legacySession]);
   });
 
   it("creates a compact title", () => {

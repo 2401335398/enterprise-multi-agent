@@ -29,6 +29,9 @@ import pytest  # noqa: E402
 from app.core.config import settings  # noqa: E402
 from app.security import auth as auth_module  # noqa: E402
 from app.security import limits as limits_module  # noqa: E402
+from app.security import (  # noqa: E402
+    rate_limit as rate_limit_module,
+)
 
 
 # ============================================================
@@ -43,6 +46,7 @@ def _reset_security_state() -> None:
     """
     auth_module._KEY_MAP_CACHE = None
     limits_module.reset_limiters()
+    rate_limit_module.reset_rate_limit_state()
 
 
 @pytest.fixture
@@ -50,6 +54,7 @@ def demo_mode(monkeypatch):
     """演示模式 + 两个测试身份。"""
 
     monkeypatch.setattr(settings, "app_mode", "demo")
+    monkeypatch.setattr(settings, "redis_url", "")
     monkeypatch.setattr(
         settings,
         "demo_api_keys",
@@ -57,6 +62,15 @@ def demo_mode(monkeypatch):
     )
     monkeypatch.setattr(
         settings, "demo_rate_limit_per_minute", 10
+    )
+    monkeypatch.setattr(
+        settings, "rate_limit_enabled", None
+    )
+    monkeypatch.setattr(
+        settings, "rate_limit_per_minute", None
+    )
+    monkeypatch.setattr(
+        settings, "rate_limit_window_seconds", 60
     )
     monkeypatch.setattr(
         settings, "demo_max_concurrent_requests", 2
@@ -80,7 +94,17 @@ def dev_mode(monkeypatch):
     """默认模式，用于证明"零回归"。"""
 
     monkeypatch.setattr(settings, "app_mode", "dev")
+    monkeypatch.setattr(settings, "redis_url", "")
     monkeypatch.setattr(settings, "demo_api_keys", "")
+    monkeypatch.setattr(
+        settings, "rate_limit_enabled", None
+    )
+    monkeypatch.setattr(
+        settings, "rate_limit_per_minute", None
+    )
+    monkeypatch.setattr(
+        settings, "rate_limit_window_seconds", 60
+    )
 
     _reset_security_state()
 
@@ -124,9 +148,18 @@ def stub_workflow(monkeypatch):
             "total_retries": 0,
         }
 
-    def fake_add_conversation(session_id, role, content):
+    async def fake_add_conversation(session_id, role, content):
         if role == "user":
             observed["session_ids"].append(session_id)
+
+    async def fake_noop(**kwargs):
+        return None
+
+    async def fake_memory_context(**kwargs):
+        return ""
+
+    async def fake_recent_conversation(*args, **kwargs):
+        return []
 
     monkeypatch.setattr(
         chat_module.agent_graph, "ainvoke", fake_ainvoke
@@ -139,10 +172,15 @@ def stub_workflow(monkeypatch):
     monkeypatch.setattr(
         chat_module.memory_manager,
         "add_episode",
-        lambda **kwargs: None,
+        fake_noop,
     )
     monkeypatch.setattr(
-        chat_module, "build_memory_context", lambda **kwargs: ""
+        chat_module, "build_memory_context", fake_memory_context
+    )
+    monkeypatch.setattr(
+        chat_module.memory_manager,
+        "get_recent_conversation",
+        fake_recent_conversation,
     )
     monkeypatch.setattr(
         chat_module, "should_process_memory", lambda message: False

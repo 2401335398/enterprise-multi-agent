@@ -1,6 +1,43 @@
 export interface HealthResponse {
   status: string;
   mode: string;
+  redis?: string;
+}
+
+export interface AuthUser {
+  id: string;
+  email: string;
+  display_name: string;
+  is_active: boolean;
+  email_verified_at?: string | null;
+  created_at: string;
+  last_login_at?: string | null;
+}
+
+export interface AuthSession {
+  access_token: string;
+  token_type: string;
+  expires_in: number;
+  user: AuthUser;
+  refresh_token?: string | null;
+}
+
+export interface RefreshSession {
+  access_token: string;
+  token_type: string;
+  expires_in: number;
+  refresh_token?: string | null;
+}
+
+export interface RateLimitInfo {
+  limit?: number;
+  remaining?: number;
+  retryAfterSeconds?: number;
+}
+
+export interface ChatResult {
+  response: ChatResponse;
+  rateLimit: RateLimitInfo;
 }
 
 export interface RuntimeMetrics {
@@ -106,5 +143,5 @@ export interface ChatSession {
 
 export type ConnectionState =
   | { status: "checking" }
-  | { status: "online"; mode: string }
+  | { status: "online"; mode: string; redis?: string }
   | { status: "offline" };

@@ -17,6 +17,9 @@ data/memory.db
 # Evaluation run outputs
 evals/agent/results/
 
-# Frontend dependencies and build output
-frontend/node_modules/
+# Dependencies and build output
+node_modules/
 frontend/dist/
+
+docker-data/
+docker-model-cache/

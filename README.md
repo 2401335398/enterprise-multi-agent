@@ -413,6 +413,31 @@ Grounded Generation
 
 企业知识库向量数据存储于 ChromaDB。
 
+### Retrieval Cache
+
+Hybrid Retrieval 是读多写少的 CPU 密集操作，因此在检索层增加 Redis
+Cache Aside：
+
+```
+Query Rewrite
+    ↓
+Redis Get (rewritten_query + filters + index_version)
+    ├── hit  → cached public chunks
+    └── miss → Hybrid Retrieval → Redis Set (TTL)
+    ↓
+Evidence Context
+```
+
+缓存约束：
+
+- 只缓存公共知识块结果，不缓存 query、对话上下文、Memory、用户数据或凭据。
+- key 中的 query 只以 SHA-256 出现，不落明文。
+- TTL 由 `RAG_CACHE_TTL_SECONDS` 控制。
+- `scripts/build_rag_index.py` 成功后写入 `data/chroma/index.version`；
+  key 包含该版本，重建索引后旧缓存自然失效并由 TTL 清理。
+- Redis 读 / 写失败都按 miss 处理，不影响检索。
+- BM25 索引在进程启动时构建；重建知识库后需要重启后端。
+
 ## 9. Memory System
 
 项目将 Workflow State、RAG 和 Memory 明确分离。
@@ -720,13 +745,39 @@ enterprise-multi-agent/
 │   ├── rag/
 │   │   ├── retriever.py
 │   │   ├── reranker.py
-│   │   └── query_rewriter.py
+│   │   ├── query_rewriter.py
+│   │   └── version.py
+│   │
+│   ├── cache/
+│   │   ├── keys.py
+│   │   └── rag.py
 │   │
 │   ├── memory/
 │   │   ├── manager.py
 │   │   ├── extractor.py
 │   │   ├── consolidator.py
 │   │   └── router.py
+│   │
+│   ├── auth/
+│   │   ├── router.py
+│   │   ├── service.py
+│   │   ├── repository.py
+│   │   ├── jwt.py
+│   │   └── passwords.py
+│   │
+│   ├── db/
+│   │   ├── base.py
+│   │   ├── session.py
+│   │   └── models/
+│   │
+│   ├── security/
+│   │   ├── auth.py
+│   │   ├── session.py
+│   │   ├── limits.py
+│   │   └── rate_limit.py
+│   │
+│   ├── infra/
+│   │   └── redis.py
 │   │
 │   ├── mcp/
 │   │
@@ -738,9 +789,23 @@ enterprise-multi-agent/
 │   │
 │   └── main.py
 │
+├── alembic/
+│   └── versions/
+│
+├── scripts/
+│   └── create_user.py
+│
 ├── knowledge_base/
 │
 ├── data/
+│
+├── frontend/
+│   └── src/
+│       ├── App.tsx
+│       ├── api.ts
+│       ├── storage.ts
+│       ├── export.ts
+│       └── components/
 │
 ├── tests/
 │   ├── demo_cases.json
@@ -755,6 +820,8 @@ enterprise-multi-agent/
 | Layer                  | Technology              |
 | ---------------------- | ----------------------- |
 | Backend                | FastAPI                 |
+| Frontend               | React 19 + TypeScript   |
+| Build / Frontend Tests | Vite + Vitest           |
 | Agent Workflow         | LangGraph               |
 | LLM                    | DeepSeek                |
 | Concurrency            | asyncio                 |
@@ -764,7 +831,8 @@ enterprise-multi-agent/
 | Sparse Retrieval       | BM25                    |
 | Fusion                 | Reciprocal Rank Fusion  |
 | Reranking              | CrossEncoder            |
-| Memory Storage         | SQLite + ChromaDB       |
+| Memory Storage         | PostgreSQL + ChromaDB   |
+| Cache / Rate Limit     | Redis (`redis.asyncio`) |
 | External Tool Protocol | MCP                     |
 | Observability          | Custom Structured Trace |
 | LLM Observability      | Langfuse                |
@@ -792,6 +860,22 @@ Install dependencies:
 pip install -r requirements.txt
 ```
 
+Start PostgreSQL (and optionally Redis) and apply the schema migration:
+
+```text
+docker compose up -d postgres redis
+python -m alembic upgrade head
+```
+
+The host-side API uses `DATABASE_URL` from `.env`. The default example points
+to PostgreSQL on `127.0.0.1:5432`. Runtime code never calls `create_all()`.
+
+Redis is optional. When `REDIS_URL` is empty the app starts exactly as before;
+`/health` reports `"redis": "disabled"`. With Redis configured, the client is
+created during startup and closed during shutdown, and `/health` reports
+`ok` or `unavailable`. Redis is the shared infrastructure for the cache and
+distributed rate-limit layers.
+
 ------
 
 ### Environment
@@ -802,6 +886,27 @@ Copy `.env.example` to `.env` and fill in real values:
 LLM_API_KEY=your_api_key
 LLM_BASE_URL=https://api.deepseek.com
 LLM_MODEL=deepseek-chat
+
+# Optional. Empty disables Redis-backed features.
+REDIS_URL=redis://127.0.0.1:6379/0
+REDIS_KEY_PREFIX=ema
+RAG_CACHE_ENABLED=true
+RAG_CACHE_TTL_SECONDS=300
+
+# Distributed rate limiting. Defaults: enabled in demo, disabled in dev;
+# per-minute falls back to DEMO_RATE_LIMIT_PER_MINUTE.
+# RATE_LIMIT_ENABLED=true
+# RATE_LIMIT_PER_MINUTE=10
+RATE_LIMIT_WINDOW_SECONDS=60
+
+# User authentication. Generate with:
+#   python -c "import secrets; print(secrets.token_urlsafe(64))"
+JWT_SECRET_KEY=replace-with-a-random-64-byte-string
+ACCESS_TOKEN_TTL_SECONDS=900
+REFRESH_TOKEN_TTL_DAYS=7
+REFRESH_TOKEN_DELIVERY=cookie
+REFRESH_TOKEN_COOKIE_SECURE=false
+AUTH_ALLOW_REGISTRATION=true
 
 LANGFUSE_PUBLIC_KEY=
 LANGFUSE_SECRET_KEY=
@@ -828,6 +933,52 @@ Open:
 http://127.0.0.1:8000/docs
 ```
 
+### Start frontend
+
+```powershell
+cd frontend
+npm install
+npm run dev
+```
+
+The UI runs at `http://127.0.0.1:5173` and proxies `/api` and `/health` to the
+backend, so authentication cookies stay same-origin. See
+[`frontend/README.md`](frontend/README.md) for the token model, per-user
+session isolation, Redis/rate-limit indicators, and the Vitest suite.
+
+### Database migrations
+
+```text
+# Upgrade to the newest schema
+python -m alembic upgrade head
+
+# Roll back one revision
+python -m alembic downgrade -1
+
+# Re-apply the revision
+python -m alembic upgrade head
+```
+
+PostgreSQL is the authoritative store for all memory records. Chroma contains
+only the semantic vector index. If a Chroma write fails after the PostgreSQL
+commit, repair the index with:
+
+```text
+python scripts/rebuild_memory_index.py
+```
+
+Run the PostgreSQL-only integration checks against an isolated test database:
+
+```powershell
+docker compose exec postgres createdb -U postgres enterprise_multi_agent_test
+$env:TEST_DATABASE_URL = "postgresql+asyncpg://postgres:postgres@127.0.0.1:5432/enterprise_multi_agent_test"
+python -m pytest tests/memory tests/auth -v
+```
+
+The migration test intentionally runs `upgrade -> downgrade -> upgrade`; never
+point `TEST_DATABASE_URL` at a database containing data you need. It now covers
+`memory_records`, `users`, and `refresh_tokens`.
+
 ------
 
 ### Demo Mode (public deployment)
@@ -839,12 +990,12 @@ For anything reachable from the internet, set `APP_MODE=demo`:
 
 | | `dev` | `demo` |
 |---|---|---|
-| Server-side auth | none | `X-API-Key` / `Authorization: Bearer`, else 401 |
+| Server-side auth | optional JWT; no credentials = local principal | `X-API-Key` / Bearer API Key / Bearer JWT, else 401 |
 | `/docs`, `/redoc`, `/openapi.json` | enabled | **404** |
 | MCP servers | connected | **never started** (no `npx` subprocess) |
 | Filesystem / shell / calculator tools | per `TOOL_POLICIES` | **hard DENY**, enforced at the executor |
-| Session scope | global | namespaced per principal (`alice:<id>`) |
-| Rate limit / concurrency / token budget | off | enforced per principal and per request |
+| Session scope | global for local; namespaced for JWT (`user:<uuid>:<id>`) | namespaced per principal (`alice:<id>`, `user:<uuid>:<id>`) |
+| Rate limit / concurrency / token budget | off | enforced; rate limit is Redis-shared across workers when configured |
 
 ```
 APP_MODE=demo
@@ -853,6 +1004,11 @@ DEMO_RATE_LIMIT_PER_MINUTE=10
 DEMO_MAX_CONCURRENT_REQUESTS=2
 DEMO_MAX_TOKENS_PER_REQUEST=50000
 DEMO_REQUEST_TIMEOUT_SECONDS=180
+
+# Optional distributed rate-limit overrides.
+# RATE_LIMIT_ENABLED=true
+# RATE_LIMIT_PER_MINUTE=10
+RATE_LIMIT_WINDOW_SECONDS=60
 ```
 
 Notes:
@@ -862,10 +1018,123 @@ Notes:
   forgetting to set `APP_MODE` silently gives you `dev`.
 - Application-layer keys and Cloudflare Access are complementary, not
   alternatives. Access gates browsers; API keys gate direct calls that bypass it.
-- Limits are per-process. Keep the demo at a single uvicorn worker, or the
-  effective limit multiplies by the worker count.
+- `POST /api/chat` rate limiting uses a Redis-backed sliding window when
+  `REDIS_URL` is set, so multiple uvicorn workers share one quota. If Redis is
+  unavailable it falls back to a per-process fixed window; that fallback is
+  best-effort, so aggregate traffic can briefly exceed the shared limit while
+  Redis is down. A rejected request returns `429` with `Retry-After`,
+  `X-RateLimit-Limit`, and `X-RateLimit-Remaining`.
+- Concurrency limiting and token budgets are still per-process/per-request.
+  Keep a single worker if you need a hard global concurrency cap.
 
 ------
+
+### User Authentication (JWT + Refresh Token)
+
+Registered users authenticate with a short-lived JWT access token plus an
+opaque, rotating refresh token. This is additive: `dev` mode still accepts
+unauthenticated requests as the local principal, and `demo` mode still accepts
+`DEMO_API_KEYS`. `/api/chat` accepts a JWT exactly like an API key, and the
+user's sessions are namespaced as `user:<uuid>:<id>`.
+
+| Endpoint | Auth | Description |
+|---|---|---|
+| `POST /api/auth/register` | none | Create an account (201). Disabled in `demo` unless `AUTH_ALLOW_REGISTRATION=true`. |
+| `POST /api/auth/login` | none | Email + password → access token, refresh token, user. |
+| `POST /api/auth/refresh` | refresh token | Rotate the refresh token, issue a new access token. |
+| `POST /api/auth/logout` | refresh token | Revoke the token family, clear the cookie (204). |
+| `POST /api/auth/logout-all` | Bearer access token | Revoke every refresh token and invalidate existing access tokens (204). |
+| `GET /api/auth/me` | Bearer access token | Current user profile. |
+
+`POST /api/auth/register` example (dev mode):
+
+```bash
+curl -X POST http://127.0.0.1:8000/api/auth/register \
+  -H "Content-Type: application/json" \
+  -d '{"email":"alice@example.com","password":"correct-horse-battery-staple"}'
+```
+
+Login with `REFRESH_TOKEN_DELIVERY=body` (CLI, tests, mobile) returns the
+refresh token in the JSON body:
+
+```bash
+curl -X POST http://127.0.0.1:8000/api/auth/login \
+  -H "Content-Type: application/json" \
+  -d '{"email":"alice@example.com","password":"correct-horse-battery-staple"}'
+```
+
+```json
+{
+  "access_token": "eyJ...",
+  "refresh_token": "rt_...",
+  "token_type": "bearer",
+  "expires_in": 900,
+  "user": {"id": "...", "email": "alice@example.com", "display_name": "alice"}
+}
+```
+
+Then refresh and call the API:
+
+```bash
+curl -X POST http://127.0.0.1:8000/api/auth/refresh \
+  -H "Content-Type: application/json" \
+  -d '{"refresh_token":"rt_..."}'
+
+curl http://127.0.0.1:8000/api/auth/me \
+  -H "Authorization: Bearer eyJ..."
+```
+
+With `REFRESH_TOKEN_DELIVERY=cookie` (the default, intended for browsers) the
+refresh token is never in the response body. It is set as an `HttpOnly` cookie
+scoped to `/api/auth`, so keep a cookie jar:
+
+```bash
+curl -c cookies.txt -X POST http://127.0.0.1:8000/api/auth/login \
+  -H "Content-Type: application/json" \
+  -d '{"email":"alice@example.com","password":"correct-horse-battery-staple"}'
+
+curl -b cookies.txt -c cookies.txt -X POST http://127.0.0.1:8000/api/auth/refresh
+curl -b cookies.txt -X POST http://127.0.0.1:8000/api/auth/logout
+```
+
+Relevant settings:
+
+| Variable | Default | Notes |
+|---|---|---|
+| `JWT_SECRET_KEY` | — | **Required in every mode**; at least 32 bytes. Startup fails fast if it is missing or too short. |
+| `ACCESS_TOKEN_TTL_SECONDS` | `900` | Short by design; refresh instead of extending it. |
+| `REFRESH_TOKEN_TTL_DAYS` | `7` | Sliding lifetime of a token family. |
+| `REFRESH_TOKEN_DELIVERY` | `cookie` | `cookie` (browser) or `body` (CLI/tests). |
+| `REFRESH_TOKEN_COOKIE_SECURE` | `false` | Set `true` behind HTTPS. |
+| `REFRESH_TOKEN_REUSE_GRACE_SECONDS` | `10` | Tolerates concurrent refreshes without treating them as theft. |
+| `AUTH_ALLOW_REGISTRATION` | auto | Defaults to enabled in `dev`, disabled in `demo`. |
+| `PASSWORD_MIN_LENGTH` | `8` | Passwords are hashed with Argon2id. |
+| `PASSWORD_MAX_LENGTH` | `128` | Bounds hashing cost. |
+
+To seed an account without exposing registration:
+
+```text
+python scripts/create_user.py --email alice@example.com --display-name Alice
+```
+
+Security properties:
+
+- Passwords are hashed with Argon2id; unknown emails still run a dummy hash so
+  login timing does not reveal whether an account exists.
+- Refresh tokens are 48 random bytes (`rt_` prefix), stored only as SHA-256
+  hashes. Every refresh rotates the token; the old row points at its successor.
+- Reusing an already-rotated refresh token is treated as theft: the whole token
+  family is revoked and `token_version` is bumped, killing outstanding access
+  tokens too. Concurrent tab refreshes are covered by the grace window.
+- Access tokens carry `sub`, `typ`, `jti`, `iat`, `exp`, `iss`, `aud`, and
+  `ver`; `ver` is compared with `users.token_version`, which `logout-all`
+  increments.
+- Email addresses are normalized (trimmed, lowercased) and unique. Login
+  failures return one generic message for both wrong password and unknown email.
+- Registration is disabled by default in `demo` mode (fail closed for public
+  deployments), and the refresh cookie is `HttpOnly` + `SameSite=Lax`.
+
+---
 
 ### Security Tests
 
@@ -876,7 +1145,48 @@ python -m pytest tests/security -v
 In-process (no server, no LLM, no cost). Covers unauthorized access, session
 cross-reads, dangerous-tool denial, rate/concurrency limits, and the token budget.
 
+Authentication has two layers:
+
+```
+# Unit tests: hashing, JWT encoding/decoding, token generation, config
+# validation. No database required.
+python -m pytest tests/auth/test_passwords.py tests/auth/test_jwt.py \
+  tests/auth/test_tokens.py tests/auth/test_config.py -v
+
+# Integration tests: registration, login, refresh rotation, reuse detection,
+# logout/logout-all, cookie delivery. Requires TEST_DATABASE_URL.
+$env:TEST_DATABASE_URL = "postgresql+asyncpg://postgres:postgres@127.0.0.1:5432/enterprise_multi_agent_test"
+python -m pytest tests/auth tests/memory -v
+```
+
+Integration tests are skipped (not failed) when `TEST_DATABASE_URL` is unset,
+so the unit suite stays runnable on a laptop without PostgreSQL.
+
+The Redis rate-limit integration suite is skipped unless `REDIS_TEST_URL` is
+set. Point it at an isolated database and run:
+
+```powershell
+$env:REDIS_TEST_URL = "redis://127.0.0.1:6379/15"
+python -m pytest tests/integration/test_rate_limit_redis.py -v
+```
+
+It covers the Lua sliding window, window expiry, 200 concurrent requests against
+one quota, and two independent clients sharing the same key.
+
 ------
+
+### Frontend Tests
+
+```powershell
+cd frontend
+npm run test
+npm run lint
+npm run build
+```
+
+Vitest + Testing Library cover the API client (JWT refresh/replay, rate-limit
+headers, auth errors), owner-scoped `localStorage`, Markdown export, sidebar
+search, citations, and an App-level integration flow with mocked `fetch`.
 
 ### Run Regression Suite
 

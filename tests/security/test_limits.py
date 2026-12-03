@@ -46,6 +46,13 @@ def test_rate_limiter_raises_after_limit(demo_mode):
     assert "Retry-After" in exc_info.value.headers
 
 
+def test_rate_limiter_consume_returns_remaining(demo_mode):
+    limiter = RateLimiter(limit_per_minute=2)
+
+    assert limiter.consume("alice") == 1
+    assert limiter.consume("alice") == 0
+
+
 def test_rate_limiter_is_per_principal(demo_mode):
     """一个用户打满了，不能连累别人。"""
 
@@ -212,16 +219,30 @@ def test_concurrency_slot_released_even_on_failure(
     async def boom(state, config=None):
         raise RuntimeError("workflow exploded")
 
+    async def noop(**kwargs):
+        return None
+
+    async def empty_context(**kwargs):
+        return ""
+
+    async def no_recent_conversation(*args, **kwargs):
+        return []
+
     monkeypatch.setattr(
         chat_module.agent_graph, "ainvoke", boom
     )
     monkeypatch.setattr(
         chat_module.memory_manager,
         "add_conversation",
-        lambda **kw: None,
+        noop,
     )
     monkeypatch.setattr(
-        chat_module, "build_memory_context", lambda **kw: ""
+        chat_module, "build_memory_context", empty_context
+    )
+    monkeypatch.setattr(
+        chat_module.memory_manager,
+        "get_recent_conversation",
+        no_recent_conversation,
     )
     monkeypatch.setattr(
         chat_module, "should_process_memory", lambda m: False

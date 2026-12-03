@@ -19,7 +19,9 @@ from app.security.auth import (
 )
 from app.security.limits import (
     get_concurrency_limiter,
-    get_rate_limiter,
+)
+from app.security.rate_limit import (
+    enforce_chat_rate_limit,
 )
 from app.security.session import resolve_session_id
 from app.security.budget import TokenBudgetExceeded
@@ -103,6 +105,9 @@ class ChatResponse(BaseModel):
 @router.post(
     "/chat",
     response_model=ChatResponse,
+    dependencies=[
+        Depends(enforce_chat_rate_limit)
+    ],
 )
 async def chat(
     request: ChatRequest,
@@ -113,14 +118,10 @@ async def chat(
     """
     演示模式外壳：鉴权 -> 限流 -> 并发闸 -> 请求级超时。
 
+    限流放在路由依赖里，确保它先于并发闸和超时执行；
     真正的业务逻辑原封不动在 _chat_impl 里，
     所以规划 / DAG 调度 / RAG / Memory 一行都没改。
     """
-
-    # ---- 服务端限流（按 principal，超限 429）----
-    get_rate_limiter().check(
-        principal.name
-    )
 
     # ---- 全局并发闸（不排队，满了直接 429）----
     await (
@@ -238,7 +239,7 @@ async def _chat_impl(
         # ====================================================
 
         memory_context = (
-            build_memory_context(
+            await build_memory_context(
                 session_id=session_id,
                 current_query=(
                     request.message
@@ -248,7 +249,7 @@ async def _chat_impl(
 
         # Context policy reads the conversation before the current message is
         # stored, so "what did I just ask" resolves to the previous turn.
-        context_decision = build_context_decision(
+        context_decision = await build_context_decision(
             session_id=session_id,
             current_query=request.message,
             memory_context=memory_context,
@@ -270,7 +271,7 @@ async def _chat_impl(
         # 5. Store Current User Message
         # ====================================================
 
-        memory_manager.add_conversation(
+        await memory_manager.add_conversation(
             session_id=session_id,
             role="user",
             content=request.message,
@@ -658,7 +659,7 @@ async def _chat_impl(
         # 11. Save Assistant Conversation Memory
         # ====================================================
 
-        memory_manager.add_conversation(
+        await memory_manager.add_conversation(
             session_id=session_id,
             role="assistant",
             content=final_answer,
@@ -677,7 +678,7 @@ async def _chat_impl(
             f"{final_answer[:500]}"
         )
 
-        memory_manager.add_episode(
+        await memory_manager.add_episode(
             session_id=session_id,
             content=episode_content,
             metadata={
