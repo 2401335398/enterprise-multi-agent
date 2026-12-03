@@ -413,6 +413,31 @@ Grounded Generation
 
 企业知识库向量数据存储于 ChromaDB。
 
+### Retrieval Cache
+
+Hybrid Retrieval 是读多写少的 CPU 密集操作，因此在检索层增加 Redis
+Cache Aside：
+
+```
+Query Rewrite
+    ↓
+Redis Get (rewritten_query + filters + index_version)
+    ├── hit  → cached public chunks
+    └── miss → Hybrid Retrieval → Redis Set (TTL)
+    ↓
+Evidence Context
+```
+
+缓存约束：
+
+- 只缓存公共知识块结果，不缓存 query、对话上下文、Memory、用户数据或凭据。
+- key 中的 query 只以 SHA-256 出现，不落明文。
+- TTL 由 `RAG_CACHE_TTL_SECONDS` 控制。
+- `scripts/build_rag_index.py` 成功后写入 `data/chroma/index.version`；
+  key 包含该版本，重建索引后旧缓存自然失效并由 TTL 清理。
+- Redis 读 / 写失败都按 miss 处理，不影响检索。
+- BM25 索引在进程启动时构建；重建知识库后需要重启后端。
+
 ## 9. Memory System
 
 项目将 Workflow State、RAG 和 Memory 明确分离。
@@ -720,7 +745,12 @@ enterprise-multi-agent/
 │   ├── rag/
 │   │   ├── retriever.py
 │   │   ├── reranker.py
-│   │   └── query_rewriter.py
+│   │   ├── query_rewriter.py
+│   │   └── version.py
+│   │
+│   ├── cache/
+│   │   ├── keys.py
+│   │   └── rag.py
 │   │
 │   ├── memory/
 │   │   ├── manager.py
@@ -743,7 +773,11 @@ enterprise-multi-agent/
 │   ├── security/
 │   │   ├── auth.py
 │   │   ├── session.py
-│   │   └── limits.py
+│   │   ├── limits.py
+│   │   └── rate_limit.py
+│   │
+│   ├── infra/
+│   │   └── redis.py
 │   │
 │   ├── mcp/
 │   │
@@ -765,6 +799,14 @@ enterprise-multi-agent/
 │
 ├── data/
 │
+├── frontend/
+│   └── src/
+│       ├── App.tsx
+│       ├── api.ts
+│       ├── storage.ts
+│       ├── export.ts
+│       └── components/
+│
 ├── tests/
 │   ├── demo_cases.json
 │   └── run_demo_regression.py
@@ -778,6 +820,8 @@ enterprise-multi-agent/
 | Layer                  | Technology              |
 | ---------------------- | ----------------------- |
 | Backend                | FastAPI                 |
+| Frontend               | React 19 + TypeScript   |
+| Build / Frontend Tests | Vite + Vitest           |
 | Agent Workflow         | LangGraph               |
 | LLM                    | DeepSeek                |
 | Concurrency            | asyncio                 |
@@ -788,6 +832,7 @@ enterprise-multi-agent/
 | Fusion                 | Reciprocal Rank Fusion  |
 | Reranking              | CrossEncoder            |
 | Memory Storage         | PostgreSQL + ChromaDB   |
+| Cache / Rate Limit     | Redis (`redis.asyncio`) |
 | External Tool Protocol | MCP                     |
 | Observability          | Custom Structured Trace |
 | LLM Observability      | Langfuse                |
@@ -815,15 +860,21 @@ Install dependencies:
 pip install -r requirements.txt
 ```
 
-Start PostgreSQL and apply the schema migration:
+Start PostgreSQL (and optionally Redis) and apply the schema migration:
 
 ```text
-docker compose up -d postgres
+docker compose up -d postgres redis
 python -m alembic upgrade head
 ```
 
 The host-side API uses `DATABASE_URL` from `.env`. The default example points
 to PostgreSQL on `127.0.0.1:5432`. Runtime code never calls `create_all()`.
+
+Redis is optional. When `REDIS_URL` is empty the app starts exactly as before;
+`/health` reports `"redis": "disabled"`. With Redis configured, the client is
+created during startup and closed during shutdown, and `/health` reports
+`ok` or `unavailable`. Redis is the shared infrastructure for the cache and
+distributed rate-limit layers.
 
 ------
 
@@ -835,6 +886,18 @@ Copy `.env.example` to `.env` and fill in real values:
 LLM_API_KEY=your_api_key
 LLM_BASE_URL=https://api.deepseek.com
 LLM_MODEL=deepseek-chat
+
+# Optional. Empty disables Redis-backed features.
+REDIS_URL=redis://127.0.0.1:6379/0
+REDIS_KEY_PREFIX=ema
+RAG_CACHE_ENABLED=true
+RAG_CACHE_TTL_SECONDS=300
+
+# Distributed rate limiting. Defaults: enabled in demo, disabled in dev;
+# per-minute falls back to DEMO_RATE_LIMIT_PER_MINUTE.
+# RATE_LIMIT_ENABLED=true
+# RATE_LIMIT_PER_MINUTE=10
+RATE_LIMIT_WINDOW_SECONDS=60
 
 # User authentication. Generate with:
 #   python -c "import secrets; print(secrets.token_urlsafe(64))"
@@ -869,6 +932,19 @@ Open:
 ```
 http://127.0.0.1:8000/docs
 ```
+
+### Start frontend
+
+```powershell
+cd frontend
+npm install
+npm run dev
+```
+
+The UI runs at `http://127.0.0.1:5173` and proxies `/api` and `/health` to the
+backend, so authentication cookies stay same-origin. See
+[`frontend/README.md`](frontend/README.md) for the token model, per-user
+session isolation, Redis/rate-limit indicators, and the Vitest suite.
 
 ### Database migrations
 
@@ -919,7 +995,7 @@ For anything reachable from the internet, set `APP_MODE=demo`:
 | MCP servers | connected | **never started** (no `npx` subprocess) |
 | Filesystem / shell / calculator tools | per `TOOL_POLICIES` | **hard DENY**, enforced at the executor |
 | Session scope | global for local; namespaced for JWT (`user:<uuid>:<id>`) | namespaced per principal (`alice:<id>`, `user:<uuid>:<id>`) |
-| Rate limit / concurrency / token budget | off | enforced per principal and per request |
+| Rate limit / concurrency / token budget | off | enforced; rate limit is Redis-shared across workers when configured |
 
 ```
 APP_MODE=demo
@@ -928,6 +1004,11 @@ DEMO_RATE_LIMIT_PER_MINUTE=10
 DEMO_MAX_CONCURRENT_REQUESTS=2
 DEMO_MAX_TOKENS_PER_REQUEST=50000
 DEMO_REQUEST_TIMEOUT_SECONDS=180
+
+# Optional distributed rate-limit overrides.
+# RATE_LIMIT_ENABLED=true
+# RATE_LIMIT_PER_MINUTE=10
+RATE_LIMIT_WINDOW_SECONDS=60
 ```
 
 Notes:
@@ -937,8 +1018,14 @@ Notes:
   forgetting to set `APP_MODE` silently gives you `dev`.
 - Application-layer keys and Cloudflare Access are complementary, not
   alternatives. Access gates browsers; API keys gate direct calls that bypass it.
-- Limits are per-process. Keep the demo at a single uvicorn worker, or the
-  effective limit multiplies by the worker count.
+- `POST /api/chat` rate limiting uses a Redis-backed sliding window when
+  `REDIS_URL` is set, so multiple uvicorn workers share one quota. If Redis is
+  unavailable it falls back to a per-process fixed window; that fallback is
+  best-effort, so aggregate traffic can briefly exceed the shared limit while
+  Redis is down. A rejected request returns `429` with `Retry-After`,
+  `X-RateLimit-Limit`, and `X-RateLimit-Remaining`.
+- Concurrency limiting and token budgets are still per-process/per-request.
+  Keep a single worker if you need a hard global concurrency cap.
 
 ------
 
@@ -1075,7 +1162,31 @@ python -m pytest tests/auth tests/memory -v
 Integration tests are skipped (not failed) when `TEST_DATABASE_URL` is unset,
 so the unit suite stays runnable on a laptop without PostgreSQL.
 
+The Redis rate-limit integration suite is skipped unless `REDIS_TEST_URL` is
+set. Point it at an isolated database and run:
+
+```powershell
+$env:REDIS_TEST_URL = "redis://127.0.0.1:6379/15"
+python -m pytest tests/integration/test_rate_limit_redis.py -v
+```
+
+It covers the Lua sliding window, window expiry, 200 concurrent requests against
+one quota, and two independent clients sharing the same key.
+
 ------
+
+### Frontend Tests
+
+```powershell
+cd frontend
+npm run test
+npm run lint
+npm run build
+```
+
+Vitest + Testing Library cover the API client (JWT refresh/replay, rate-limit
+headers, auth errors), owner-scoped `localStorage`, Markdown export, sidebar
+search, citations, and an App-level integration flow with mocked `fetch`.
 
 ### Run Regression Suite
 

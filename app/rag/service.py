@@ -1,3 +1,7 @@
+from app.cache.rag import (
+    get_or_compute_retrieval,
+)
+
 from app.rag.context_builder import (
     build_context,
 )
@@ -8,6 +12,10 @@ from app.rag.hybrid import (
 
 from app.rag.query_rewriter import (
     rewrite_query,
+)
+
+from app.rag.version import (
+    get_index_version,
 )
 
 
@@ -36,12 +44,25 @@ class RAGService:
 
         # =========================
         # 2. Hybrid Retrieval
+        #
+        # Cache Aside：只缓存公共知识块结果。
+        # 命中时跳过向量 + BM25 + rerank；
+        # miss / Redis 故障时走原链路。
         # =========================
 
         results = (
-            hybrid_retrieve(
-                query=rewritten_query,
+            await get_or_compute_retrieval(
+                rewritten_query=rewritten_query,
                 filters=filters,
+                index_version=(
+                    get_index_version()
+                ),
+                compute=lambda: (
+                    hybrid_retrieve(
+                        query=rewritten_query,
+                        filters=filters,
+                    )
+                ),
             )
         )
 

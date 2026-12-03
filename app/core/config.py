@@ -18,6 +18,37 @@ class Settings(BaseSettings):
     database_command_timeout_seconds: float = 30.0
 
     # ========================================================
+    # Redis（可选基础设施）
+    #
+    # REDIS_URL 为空 = 关闭 Redis 相关功能，应用行为与
+    # 未引入 Redis 时完全一致。
+    #
+    # Compose 中 backend 会通过环境变量覆盖为 redis 服务名；
+    # 本机直接运行 uvicorn 时指向 127.0.0.1。
+    # ========================================================
+
+    redis_url: str = ""
+    redis_key_prefix: str = "ema"
+
+    # 故障时快速失败，避免 Redis 抖动拖慢聊天请求。
+    redis_connect_timeout_seconds: float = 1.0
+    redis_socket_timeout_seconds: float = 0.5
+
+    redis_max_connections: int = 20
+    redis_health_check_interval_seconds: int = 30
+
+    # ========================================================
+    # RAG 检索缓存
+    #
+    # 只在 REDIS_URL 已配置时生效。
+    # 缓存 value 只包含公共知识块检索结果，
+    # 不包含 query、对话上下文、memory 或任何凭据。
+    # ========================================================
+
+    rag_cache_enabled: bool = True
+    rag_cache_ttl_seconds: int = 300
+
+    # ========================================================
     # 运行模式
     #
     #   dev  —— 现状：无鉴权、Swagger 开启、MCP 正常启动
@@ -45,6 +76,24 @@ class Settings(BaseSettings):
     demo_max_tokens_per_request: int = 50000
 
     demo_request_timeout_seconds: float = 180.0
+
+    # ========================================================
+    # 分布式限流
+    #
+    # 未显式配置时：
+    #   RATE_LIMIT_ENABLED = None -> demo 模式开启，dev 模式关闭
+    #   RATE_LIMIT_PER_MINUTE = None -> 沿用 demo 模式的限额
+    #
+    # Redis 可用时，多个 worker 共享同一个滑动窗口；
+    # Redis 不可用时降级为进程内固定窗口。
+    #
+    # 限额作用于 rate_limit_window_seconds 窗口；
+    # 默认 60 秒，所以命名为 per_minute。
+    # ========================================================
+
+    rate_limit_enabled: bool | None = None
+    rate_limit_per_minute: int | None = None
+    rate_limit_window_seconds: int = 60
 
     # ========================================================
     # 用户认证：JWT + Refresh Token
@@ -95,6 +144,33 @@ class Settings(BaseSettings):
         if self.auth_allow_registration is None:
             return not self.is_demo
         return self.auth_allow_registration
+
+    @property
+    def redis_namespace(self) -> str:
+        """
+        Redis key 命名空间。
+
+        带上 app_mode，避免本地 dev、demo、测试共用
+        同一个 Redis 时互相读到对方的缓存或计数。
+        """
+        return (
+            f"{self.redis_key_prefix}:"
+            f"{self.app_mode.strip().lower()}"
+        )
+
+    @property
+    def rate_limiting_enabled(self) -> bool:
+        """demo 默认开启限流，dev 默认关闭；可显式覆盖。"""
+        if self.rate_limit_enabled is None:
+            return self.is_demo
+        return self.rate_limit_enabled
+
+    @property
+    def rate_limit_per_minute_value(self) -> int:
+        """未单独配置时沿用 demo 限额。"""
+        if self.rate_limit_per_minute is None:
+            return self.demo_rate_limit_per_minute
+        return self.rate_limit_per_minute
 
 
 settings = Settings()

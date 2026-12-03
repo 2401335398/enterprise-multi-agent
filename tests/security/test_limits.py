@@ -46,6 +46,13 @@ def test_rate_limiter_raises_after_limit(demo_mode):
     assert "Retry-After" in exc_info.value.headers
 
 
+def test_rate_limiter_consume_returns_remaining(demo_mode):
+    limiter = RateLimiter(limit_per_minute=2)
+
+    assert limiter.consume("alice") == 1
+    assert limiter.consume("alice") == 0
+
+
 def test_rate_limiter_is_per_principal(demo_mode):
     """一个用户打满了，不能连累别人。"""
 

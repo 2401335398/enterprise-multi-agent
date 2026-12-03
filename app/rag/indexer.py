@@ -18,6 +18,11 @@ from app.rag.vector_store import (
     vector_store,
 )
 
+from app.rag.version import (
+    compute_index_version,
+    write_index_version,
+)
+
 
 def build_index():
 
@@ -91,6 +96,15 @@ def build_index():
         ],
     )
 
+    version = compute_index_version(
+        chunks
+    )
+
+    write_index_version(
+        version
+    )
+
     print(
-        "[RAG] index completed."
+        "[RAG] index completed "
+        f"(version={version[:12]})."
     )

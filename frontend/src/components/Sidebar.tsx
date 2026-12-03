@@ -1,4 +1,5 @@
-import { MessageSquare, PanelLeftClose, Plus, Trash2 } from "lucide-react";
+import { MessageSquare, PanelLeftClose, Plus, Search, Trash2, X } from "lucide-react";
+import { useState } from "react";
 import type { ChatSession } from "../types";
 
 interface SidebarProps {
@@ -22,7 +23,18 @@ export function Sidebar({
   onCreate,
   onDelete,
 }: SidebarProps) {
+  const [query, setQuery] = useState("");
+  const normalizedQuery = query.trim().toLowerCase();
   const sorted = [...sessions].sort((a, b) => b.updatedAt - a.updatedAt);
+  const filtered = normalizedQuery
+    ? sorted.filter(
+        (session) =>
+          session.title.toLowerCase().includes(normalizedQuery) ||
+          session.messages.some((message) =>
+            message.content.toLowerCase().includes(normalizedQuery),
+          ),
+      )
+    : sorted;
 
   return (
     <aside className={`sidebar ${open ? "sidebar--open" : ""}`} aria-label="会话列表">
@@ -42,9 +54,29 @@ export function Sidebar({
         新建会话
       </button>
 
+      <div className="session-search">
+        <Search size={14} aria-hidden="true" />
+        <input
+          value={query}
+          onChange={(event) => setQuery(event.target.value)}
+          placeholder="搜索会话"
+          aria-label="搜索会话"
+        />
+        {query && (
+          <button type="button" onClick={() => setQuery("")} aria-label="清空搜索">
+            <X size={13} />
+          </button>
+        )}
+      </div>
+
       <div className="session-list">
-        <div className="session-list__label">最近会话</div>
-        {sorted.map((session) => (
+        <div className="session-list__label">
+          {normalizedQuery ? `搜索结果 ${filtered.length}` : "最近会话"}
+        </div>
+        {filtered.length === 0 && (
+          <p className="session-list__empty">没有匹配的会话</p>
+        )}
+        {filtered.map((session) => (
           <div
             className={`session-row ${session.id === activeId ? "session-row--active" : ""}`}
             key={session.id}

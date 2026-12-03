@@ -16,6 +16,21 @@ services:
       retries: 10
     restart: unless-stopped
 
+  redis:
+    image: redis:7-alpine
+    # 缓存和限流计数都是可重建的临时状态：
+    # 不做 RDB / AOF 持久化，重启后从空开始。
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    ports:
+      # 只绑定本机，方便 redis-cli 调试；不要暴露到公网。
+      - "127.0.0.1:6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
   backend:
     build:
       context: .
@@ -25,6 +40,9 @@ services:
     environment:
       APP_MODE: demo
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-enterprise_multi_agent}
+      REDIS_URL: redis://redis:6379/0
+      RAG_CACHE_ENABLED: ${RAG_CACHE_ENABLED:-true}
+      RAG_CACHE_TTL_SECONDS: ${RAG_CACHE_TTL_SECONDS:-300}
       # Local compose serves HTTP. Set this to true when running behind HTTPS.
       REFRESH_TOKEN_COOKIE_SECURE: ${REFRESH_TOKEN_COOKIE_SECURE:-false}
       # Demo registration is closed unless explicitly enabled.
@@ -34,6 +52,8 @@ services:
       python -m uvicorn app.main:app --host 0.0.0.0 --port 8000"
     depends_on:
       postgres:
+        condition: service_healthy
+      redis:
         condition: service_healthy
     volumes:
       - ./docker-data:/app/data

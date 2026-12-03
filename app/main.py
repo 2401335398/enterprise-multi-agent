@@ -11,6 +11,12 @@ from contextlib import (
 from app.core.config import settings
 from app.db.session import dispose_database_engine
 
+from app.infra.redis import (
+    close_redis,
+    init_redis,
+    redis_status,
+)
+
 from app.mcp.manager import (
     mcp_manager,
 )
@@ -38,6 +44,9 @@ async def lifespan(
     validate_demo_config()
     validate_auth_config()
 
+    # Redis 是可选的：连不上只降级，不阻止启动。
+    await init_redis()
+
     print(
         f"[APP] mode = {settings.app_mode}"
     )
@@ -53,7 +62,10 @@ async def lifespan(
         try:
             yield
         finally:
-            await dispose_database_engine()
+            try:
+                await close_redis()
+            finally:
+                await dispose_database_engine()
             print("[APP] Shutting down...")
         return
 
@@ -97,10 +109,15 @@ async def lifespan(
         print(
             "[APP] Shutting down MCP..."
         )
-        await (
-            mcp_manager.disconnect_all()
-        )
-        await dispose_database_engine()
+        try:
+            await (
+                mcp_manager.disconnect_all()
+            )
+        finally:
+            try:
+                await close_redis()
+            finally:
+                await dispose_database_engine()
 
 
 # 演示/生产模式关闭 Swagger、ReDoc 与 OpenAPI schema。
@@ -126,6 +143,8 @@ async def health():
     return {
         "status": "ok",
         "mode": settings.app_mode,
+        # Redis 故障不影响探活结果，只作为运维观察字段。
+        "redis": await redis_status(),
     }
 
 

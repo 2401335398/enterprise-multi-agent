@@ -1,9 +1,12 @@
 """
 请求限流与并发限制。
 
-都是**进程内**实现 —— 演示固定单 uvicorn worker，够用且不引新依赖。
-若将来上多 worker，计数会各算各的，等于限额乘以 worker 数，
-届时需要换成 Redis 之类的共享后端。
+RateLimiter 是进程内固定窗口实现，现在主要作为
+Redis 分布式限流不可用时的降级路径，
+见 app/security/rate_limit.py。
+
+ConcurrencyLimiter 仍然是进程内实现：它控制的是
+本进程同时在跑的 workflow 数，不追求跨 worker 的全局并发上限。
 """
 
 from __future__ import annotations
@@ -23,28 +26,35 @@ class RateLimiter:
         self,
         limit_per_minute: int,
         window_seconds: float = 60.0,
+        enabled: bool | None = None,
     ):
         self.limit = limit_per_minute
         self.window_seconds = window_seconds
 
+        # None 保持历史行为：仅 demo 模式生效。
+        # 分布式限流降级路径会显式传 enabled=True。
+        self.enabled = enabled
+
         # principal -> (窗口起点, 本窗口已用次数)
         self._buckets: dict[str, tuple[float, int]] = {}
 
-    def check(self, key: str) -> None:
+    def _is_enabled(self) -> bool:
+        if self.enabled is None:
+            return settings.is_demo
+        return self.enabled
+
+    def consume(self, key: str) -> int:
         """
-        用掉一次配额。超限抛 429（带 Retry-After）。
+        用掉一次配额，返回剩余次数。超限抛 429（带 Retry-After）。
 
         limit <= 0 视为不限流。
         """
 
-        # 只在演示模式生效。
-        # dev 模式必须与改动前完全一致，否则本地评测跑 40+ 条请求
-        # 时会被自己限流（评测套件是无感的，不能要求它改配置）。
-        if not settings.is_demo:
-            return
+        if not self._is_enabled():
+            return max(0, self.limit)
 
         if self.limit <= 0:
-            return
+            return max(0, self.limit)
 
         now = time.monotonic()
 
@@ -75,6 +85,13 @@ class RateLimiter:
             )
 
         self._buckets[key] = (window_start, used + 1)
+
+        return max(0, self.limit - (used + 1))
+
+    def check(self, key: str) -> None:
+        """用掉一次配额。超限抛 429（带 Retry-After）。"""
+
+        self.consume(key)
 
     def reset(self) -> None:
         """测试用。"""
